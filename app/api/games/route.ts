@@ -1,0 +1,135 @@
+import type { Player } from "@/lib/server/auth"
+import { requirePlayer } from "@/lib/server/auth"
+import { withTx } from "@/lib/server/db"
+import {
+  assertNoActiveGame,
+  deleteWaitingGames,
+  generateCode,
+  insertGame,
+  lockGame,
+  mapGame,
+  parseMinutes,
+  purgeStaleWaitingGames,
+  saveGame,
+  seatOf,
+  seatPlayer,
+} from "@/lib/server/games"
+import { leaveRoomTx } from "@/lib/server/rooms"
+import { HttpError, json, readBody, route } from "@/lib/server/http"
+import type { Queryable } from "@/lib/server/types"
+
+async function createWaitingGame(
+  db: Queryable,
+  player: Player,
+  mode: "private" | "random",
+  minutes: number,
+  now: number,
+) {
+  const host = { id: player.id, name: player.name }
+  const hostIsRed = Math.random() < 0.5
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await db.query("SAVEPOINT create_room")
+      const game = await insertGame(db, {
+        mode,
+        status: "waiting",
+        timeMs: minutes * 60_000,
+        red: hostIsRed ? host : null,
+        black: hostIsRed ? null : host,
+        code: mode === "private" ? generateCode() : null,
+        now,
+      })
+      await db.query("RELEASE SAVEPOINT create_room")
+      return game
+    } catch (error) {
+      await db.query("ROLLBACK TO SAVEPOINT create_room")
+      if ((error as { code?: string }).code !== "23505") throw error
+    }
+  }
+  throw new HttpError(500, "CODE_GENERATION_FAILED")
+}
+
+export const POST = route(async (req) => {
+  const player = await requirePlayer(req)
+  const body = await readBody(req)
+  const action = body.action
+  const now = Date.now()
+
+  if (action === "create") {
+    const minutes = parseMinutes(body.timeMinutes)
+    const game = await withTx(async (db) => {
+      await purgeStaleWaitingGames(db, now)
+      await assertNoActiveGame(db, player.id)
+      await leaveRoomTx(db, player.id, now)
+      await deleteWaitingGames(db, player.id)
+      return createWaitingGame(db, player, "private", minutes, now)
+    })
+    return json({ gameId: game.id })
+  }
+
+  if (action === "join") {
+    const code = typeof body.code === "string" ? body.code.trim().toUpperCase().slice(0, 12) : ""
+    if (!/^[A-Z0-9]{4,12}$/.test(code)) throw new HttpError(400, "INVALID_CODE")
+    const gameId = await withTx(async (db) => {
+      const { rows } = await db.query("SELECT id FROM xq_games WHERE code = $1", [code])
+      if (!rows[0]) throw new HttpError(404, "ROOM_NOT_FOUND")
+      const g = await lockGame(db, String(rows[0].id))
+      if (g.redId === player.id || g.blackId === player.id) return g.id
+      if (g.status !== "waiting" || (g.redId && g.blackId)) throw new HttpError(409, "ROOM_FULL")
+      await assertNoActiveGame(db, player.id)
+      await leaveRoomTx(db, player.id, now)
+      await deleteWaitingGames(db, player.id)
+      seatPlayer(g, player, now)
+      await saveGame(db, g)
+      return g.id
+    })
+    return json({ gameId })
+  }
+
+  if (action === "random") {
+    const minutes = parseMinutes(body.timeMinutes)
+    const gameId = await withTx(async (db) => {
+      await purgeStaleWaitingGames(db, now)
+      await assertNoActiveGame(db, player.id)
+      await leaveRoomTx(db, player.id, now)
+      const { rows: mine } = await db.query(
+        `SELECT id FROM xq_games WHERE status = 'waiting' AND mode = 'random' AND time_ms = $2
+           AND (red_id = $1 OR black_id = $1) LIMIT 1`,
+        [player.id, minutes * 60_000],
+      )
+      if (mine[0]) return String(mine[0].id)
+      await deleteWaitingGames(db, player.id)
+      const { rows } = await db.query(
+        `SELECT * FROM xq_games
+         WHERE status = 'waiting' AND mode = 'random' AND time_ms = $1
+           AND COALESCE(red_id, black_id) <> $2
+           AND GREATEST(red_seen, black_seen) > $3
+         ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
+        [minutes * 60_000, player.id, now - 8_000],
+      )
+      if (rows[0]) {
+        const g = mapGame(rows[0])
+        seatPlayer(g, player, now)
+        await saveGame(db, g)
+        return g.id
+      }
+      return (await createWaitingGame(db, player, "random", minutes, now)).id
+    })
+    return json({ gameId })
+  }
+
+  if (action === "cancel") {
+    const gameId = typeof body.gameId === "string" ? body.gameId : ""
+    await withTx(async (db) => {
+      const g = await lockGame(db, gameId)
+      seatOf(g, player.id)
+      if (g.status === "waiting") {
+        await db.query("DELETE FROM xq_games WHERE id = $1", [g.id])
+        await leaveRoomTx(db, player.id, Date.now())
+      }
+    })
+    return json({ ok: true })
+  }
+
+  throw new HttpError(400, "UNKNOWN_ACTION")
+})
